@@ -20,17 +20,3 @@ data:
   REDIS_HOST: "redis"
   REDIS_PORT: "6379"
   CACHE_TTL:  "30"
----
-# TEMPLATE — populate real values before applying.
-# Generate base64: echo -n 'your-value' | base64
-# Or use setup.sh which creates this secret from env vars.
-apiVersion: v1
-kind: Secret
-metadata:
-  name: guardian-secrets
-  namespace: guardian
-type: Opaque
-stringData:
-  db-password:         "${DB_PASSWORD}"
-  waqi-token:          "${WAQI_TOKEN}"
-  discord-webhook-url: "https://discord.com/api/webhooks/${DISCORD_ID}/${DISCORD_TOKEN}/slack"

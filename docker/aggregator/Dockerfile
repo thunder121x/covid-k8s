@@ -6,10 +6,11 @@ RUN pip install --no-cache-dir \
     fastapi==0.109.2 \
     uvicorn[standard]==0.27.1 \
     asyncpg==0.29.0 \
-    redis==5.0.3 \
     prometheus-client==0.20.0
 
+RUN useradd --create-home app
 COPY app.py .
+USER app
 
 EXPOSE 8002
 

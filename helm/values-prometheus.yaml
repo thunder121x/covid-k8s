@@ -5,7 +5,6 @@
 # ── Grafana ───────────────────────────────────────────────────────────────────
 grafana:
   enabled: true
-  adminPassword: "guardian-admin"   # change before real use
 
   persistence:
     enabled: false
@@ -43,7 +42,7 @@ grafana:
       guardian-overview:
         json: >
           {
-            "title": "Guardian Cluster — PM2.5 Bangkok",
+            "title": "Bangkok Air Monitor",
             "uid": "guardian-aqi",
             "timezone": "Asia/Bangkok",
             "refresh": "15s",

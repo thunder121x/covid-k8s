@@ -81,7 +81,7 @@ spec:
               {{ $value | humanizePercentage }} over the last 5 minutes.
 
         - alert: SensorDataStale
-          expr: time() - aqi_last_ingest_timestamp > 120
+          expr: (time() - aqi_last_ingest_timestamp > 3600) and (aqi_last_ingest_timestamp > 0)
           for: 1m
           labels:
             severity: critical

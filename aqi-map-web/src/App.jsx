@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   MapContainer,
   Marker,
@@ -35,58 +35,24 @@ const DISTRICT_LOCATIONS = {
 };
 
 const SAMPLE_DATA = [
-  { district: "Bangkok", pm25: 31.8, last_reading: new Date().toISOString() },
-  { district: "Pathum Wan", pm25: 44.6, last_reading: new Date().toISOString() },
-  { district: "Din Daeng", pm25: 59.1, last_reading: new Date().toISOString() },
-  { district: "Chatuchak", pm25: 72.4, last_reading: new Date().toISOString() },
-  { district: "Bang Na", pm25: 22.9, last_reading: new Date().toISOString() },
+  { district: "Bangkok", aqi: 43, last_reading: null },
+  { district: "Pathum Wan", aqi: 67, last_reading: null },
+  { district: "Din Daeng", aqi: 102, last_reading: null },
+  { district: "Chatuchak", aqi: 164, last_reading: null },
+  { district: "Bang Na", aqi: 33, last_reading: null },
 ];
 
 const LEVELS = [
-  {
-    max: 15,
-    label: "Excellent",
-    shortLabel: "Clean",
-    tone: "good",
-    color: "#22c55e",
-    description: "Air is clear and comfortable for outdoor activity.",
-  },
-  {
-    max: 25,
-    label: "Good",
-    shortLabel: "Good",
-    tone: "fresh",
-    color: "#84cc16",
-    description: "Air quality is healthy for most people.",
-  },
-  {
-    max: 37.5,
-    label: "Moderate",
-    shortLabel: "Moderate",
-    tone: "watch",
-    color: "#facc15",
-    description: "Sensitive groups may want to watch conditions.",
-  },
-  {
-    max: 75,
-    label: "Unhealthy for sensitive groups",
-    shortLabel: "Sensitive",
-    tone: "warn",
-    color: "#fb923c",
-    description: "Children, older adults, and sensitive groups should reduce exposure.",
-  },
-  {
-    max: Infinity,
-    label: "Unhealthy",
-    shortLabel: "High",
-    tone: "danger",
-    color: "#ef4444",
-    description: "Limit outdoor activity and consider a mask outdoors.",
-  },
+  { max: 50, label: "Good", shortLabel: "Good", color: "#22c55e" },
+  { max: 100, label: "Moderate", shortLabel: "Moderate", color: "#e6b41c" },
+  { max: 150, label: "Unhealthy for sensitive groups", shortLabel: "Sensitive", color: "#fb923c" },
+  { max: 200, label: "Unhealthy", shortLabel: "Unhealthy", color: "#ef4444" },
+  { max: 300, label: "Very unhealthy", shortLabel: "Very high", color: "#9333ea" },
+  { max: Infinity, label: "Hazardous", shortLabel: "Hazardous", color: "#881337" },
 ];
 
-function getLevel(pm25) {
-  return LEVELS.find((level) => pm25 <= level.max) || LEVELS[LEVELS.length - 1];
+function getLevel(aqi) {
+  return LEVELS.find((level) => aqi <= level.max) || LEVELS[LEVELS.length - 1];
 }
 
 function getFallbackLocation(district) {
@@ -104,15 +70,15 @@ function getFallbackLocation(district) {
 function normalizeReading(reading) {
   const district = String(reading.district || "Bangkok");
   const location = DISTRICT_LOCATIONS[district] || getFallbackLocation(district);
-  const pm25 = Number(reading.pm25 || 0);
-  const level = getLevel(pm25);
+  const aqi = reading.aqi;
+  const level = getLevel(aqi);
 
   return {
     district,
     displayName: location.label,
     lat: location.lat,
     lng: location.lng,
-    pm25,
+    aqi,
     level,
     lastReading: reading.last_reading,
   };
@@ -146,7 +112,7 @@ function escapeHtml(value) {
     .replace(/'/g, "&#039;");
 }
 
-function createPm25Icon(item) {
+function createAqiIcon(item) {
   const label = escapeHtml(item.displayName);
   const shortLabel = escapeHtml(item.level.shortLabel);
 
@@ -158,7 +124,7 @@ function createPm25Icon(item) {
     html: `
       <div class="pm25Pin" style="--pin-color: ${item.level.color}">
         <div class="pinNeedle">
-          <span>${Math.round(item.pm25)}</span>
+          <span>${Math.round(item.aqi)}</span>
         </div>
         <div class="pinLabel">
           <strong>${label}</strong>
@@ -175,12 +141,18 @@ function App() {
   const [error, setError] = useState("");
   const [lastSync, setLastSync] = useState("");
 
-  async function loadData() {
-    setStatus((current) => (current === "live" ? "refreshing" : "loading"));
+  const pending = useRef(false);
+  const controller = useRef(null);
+  const [refreshing, setRefreshing] = useState(false);
+
+  async function loadData(signal) {
+    if (pending.current || signal.aborted) return true;
+    pending.current = true;
+    setRefreshing(true);
     setError("");
 
     try {
-      const response = await fetch(API_URL, { cache: "no-store" });
+      const response = await fetch(API_URL, { cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]) });
 
       if (!response.ok) {
         throw new Error(`API returned ${response.status}`);
@@ -188,8 +160,13 @@ function App() {
 
       const data = await response.json();
 
-      if (Array.isArray(data) && data.length > 0) {
-        setReadings(data);
+      if (!Array.isArray(data)) throw new Error("Unexpected station response");
+      const valid = data.filter((station) =>
+        station && typeof station.district === "string" &&
+        Number.isFinite(station.aqi) && station.aqi >= 0 && station.aqi <= 500
+      );
+      if (valid.length > 0) {
+        setReadings(valid);
         setStatus("live");
         return true;
       } else {
@@ -197,30 +174,45 @@ function App() {
         setStatus("empty");
         return true;
       }
-    } catch (nextError) {
+    } catch {
+      if (signal.aborted) return false;
       setReadings(SAMPLE_DATA);
       setStatus("offline");
-      setError(nextError?.message || "Cannot connect to API");
+      setError("The live feed is unavailable. The map shows sample readings.");
       return false;
     } finally {
-      setLastSync(new Date().toISOString());
+      if (controller.current?.signal === signal) {
+        pending.current = false;
+        if (!signal.aborted) {
+          setRefreshing(false);
+          setLastSync(new Date().toISOString());
+        }
+      }
     }
   }
 
   useEffect(() => {
     let timer;
+    const subscription = new AbortController();
+    controller.current = subscription;
 
     async function loadAndSchedule() {
-      const ok = await loadData();
-      timer = window.setTimeout(loadAndSchedule, ok ? REFRESH_INTERVAL_MS : 5000);
+      const ok = await loadData(subscription.signal);
+      if (!subscription.signal.aborted) {
+        timer = window.setTimeout(loadAndSchedule, ok ? REFRESH_INTERVAL_MS : 5000);
+      }
     }
 
     timer = window.setTimeout(loadAndSchedule, 0);
-    return () => window.clearTimeout(timer);
+    return () => {
+      subscription.abort();
+      pending.current = false;
+      window.clearTimeout(timer);
+    };
   }, []);
 
   const mapData = useMemo(() => {
-    return readings.map(normalizeReading).sort((a, b) => b.pm25 - a.pm25);
+    return readings.map(normalizeReading).sort((a, b) => b.aqi - a.aqi);
   }, [readings]);
 
   const summary = useMemo(() => {
@@ -233,7 +225,7 @@ function App() {
       };
     }
 
-    const total = mapData.reduce((sum, item) => sum + item.pm25, 0);
+    const total = mapData.reduce((sum, item) => sum + item.aqi, 0);
     const average = total / mapData.length;
 
     return {
@@ -244,12 +236,14 @@ function App() {
     };
   }, [mapData]);
 
+  const sampleMode = status === "empty" || status === "offline";
+  const average = mapData.length ? summary.average.toFixed(1) : "—";
+
   const statusText = {
     loading: "Connecting to API",
-    refreshing: "Refreshing live data",
-    live: "Live API",
-    empty: "API online, sample map",
-    offline: "Sample map",
+    live: "Recent WAQI data",
+    empty: "Sample data · no recent readings",
+    offline: "Sample data · feed unavailable",
   }[status];
 
   return (
@@ -264,7 +258,7 @@ function App() {
         className="mapCanvas"
       >
         <TileLayer
-          attribution='&copy; <a href="https://carto.com/">Carto</a>'
+          attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/">CARTO</a>'
           url="https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png"
         />
         <ZoomControl position="bottomright" />
@@ -273,7 +267,7 @@ function App() {
           <Marker
             key={item.district}
             position={[item.lat, item.lng]}
-            icon={createPm25Icon(item)}
+            icon={createAqiIcon(item)}
           >
             <Popup>
               <div className="popupCard">
@@ -287,14 +281,13 @@ function App() {
                   </div>
                 </div>
                 <div className="popupValue">
-                  <strong>{item.pm25.toFixed(1)}</strong>
-                  <span>ug/m3 PM2.5</span>
+                  <strong>{item.aqi.toFixed(1)}</strong>
+                  <span>PM2.5 AQI</span>
                 </div>
                 <div className="popupBadge" style={{ color: item.level.color }}>
                   {item.level.label}
                 </div>
-                <p className="popupDescription">{item.level.description}</p>
-                <p className="popupTime">Updated {formatTime(item.lastReading)}</p>
+                <p className="popupTime">{sampleMode ? "Illustrative reading" : `Observed ${formatTime(item.lastReading)}`}</p>
               </div>
             </Popup>
           </Marker>
@@ -306,8 +299,8 @@ function App() {
           <AirIcon />
         </div>
         <div className="brandCopy">
-          <span>Guardian Air Map</span>
-          <strong>Bangkok PM2.5 monitoring</strong>
+          <span>Bangkok Air Monitor</span>
+          <strong>PM2.5 air quality index</strong>
         </div>
         <div className={`connectionPill ${status}`}>
           <span />
@@ -315,13 +308,13 @@ function App() {
         </div>
         <div className="statusMetric">
           <small>Average</small>
-          <strong>{summary.average.toFixed(1)}</strong>
+          <strong>{average}</strong>
         </div>
         <div className="statusMetric">
-          <small>Worst area</small>
+          <small>Highest reading</small>
           <strong>{summary.highest?.displayName || "-"}</strong>
         </div>
-        <button className="iconButton" type="button" onClick={loadData} aria-label="Refresh map data">
+        <button className="iconButton" type="button" onClick={() => { if (controller.current) loadData(controller.current.signal); }} disabled={refreshing} aria-label="Refresh map data">
           <RefreshIcon />
         </button>
       </section>
@@ -329,9 +322,9 @@ function App() {
       <aside className="insightPanel">
         <div className="panelHero" style={{ "--level-color": summary.level.color }}>
           <div>
-            <p>City average</p>
-            <h1>{summary.average.toFixed(1)}</h1>
-            <span>ug/m3 PM2.5</span>
+            <p>Displayed station mean</p>
+            <h1>{average}</h1>
+            <span>PM2.5 AQI</span>
           </div>
           <div className="airGauge">
             <SpeedIcon />
@@ -341,15 +334,15 @@ function App() {
         <div className="levelCallout" style={{ borderColor: summary.level.color }}>
           <WarningAmberIcon />
           <div>
-            <strong>{summary.level.label}</strong>
-            <p>{summary.level.description}</p>
+            <strong>{mapData.length ? summary.level.label : "No station readings yet"}</strong>
+            {sampleMode && <p>Illustrative values for the demo.</p>}
           </div>
         </div>
 
         <div className="miniGrid">
           <MetricCard label="Stations" value={mapData.length} />
-          <MetricCard label="Highest" value={summary.highest ? summary.highest.pm25.toFixed(1) : "-"} />
-          <MetricCard label="Lowest" value={summary.lowest ? summary.lowest.pm25.toFixed(1) : "-"} />
+          <MetricCard label="Highest" value={summary.highest ? summary.highest.aqi.toFixed(1) : "-"} />
+          <MetricCard label="Lowest" value={summary.lowest ? summary.lowest.aqi.toFixed(1) : "-"} />
         </div>
 
         {error && <div className="apiNotice">{error}</div>}
@@ -357,10 +350,12 @@ function App() {
         <div className="rankingHeader">
           <div>
             <p>Area ranking</p>
-            <h2>Live PM2.5 pins</h2>
+            <h2>Station readings</h2>
           </div>
-          <span>Updated {formatTime(lastSync)}</span>
+          <span>Checked {formatTime(lastSync)}</span>
         </div>
+
+        <p className="apiNotice">Live data from <a href="https://aqicn.org/">World Air Quality Index</a>.</p>
 
         <div className="areaList">
           {mapData.map((item, index) => (
@@ -371,7 +366,7 @@ function App() {
                 <strong>{item.displayName}</strong>
                 <small>{item.level.shortLabel}</small>
               </div>
-              <b>{item.pm25.toFixed(1)}</b>
+              <b>{item.aqi.toFixed(1)}</b>
             </article>
           ))}
         </div>

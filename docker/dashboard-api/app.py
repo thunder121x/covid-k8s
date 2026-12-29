@@ -6,6 +6,7 @@ import time
 
 import asyncpg
 import redis.asyncio as aioredis
+from redis.exceptions import RedisError
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
 from prometheus_client import (
@@ -18,7 +19,7 @@ from prometheus_client import (
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Dashboard API", version="1.0.0")
+app = FastAPI(title="Bangkok Air Monitor API", version="1.0.0")
 
 CACHE_TTL = int(os.getenv("CACHE_TTL", "30"))
 
@@ -104,11 +105,15 @@ async def shutdown() -> None:
 @app.get("/aqi")
 async def get_aqi():
     start = time.time()
-    cache_key = "aqi:bangkok:latest"
+    cache_key = "aqi:bangkok:stations:v2"
 
     try:
         if redis_client and redis_healthy:
-            cached = await redis_client.get(cache_key)
+            try:
+                cached = await redis_client.get(cache_key)
+            except RedisError:
+                logger.warning("Cache read unavailable")
+                cached = None
             if cached:
                 cache_hits_total.inc()
                 http_requests_total.labels(
@@ -122,28 +127,26 @@ async def get_aqi():
 
         async with db_pool.acquire() as conn:
             rows = await conn.fetch("""
-                SELECT district,
-                       AVG(pm25)  AS avg_pm25,
-                       MAX(time)  AS last_reading
-                FROM   sensor_readings
-                WHERE  time > NOW() - INTERVAL '1 hour'
-                GROUP  BY district
-                ORDER  BY district
+                SELECT DISTINCT ON (district) district, aqi, reported_at
+                FROM station_aqi_latest
+                WHERE reported_at BETWEEN NOW() - INTERVAL '3 hours' AND NOW()
+                ORDER BY district, reported_at DESC, station_id
             """)
 
         result = [
             {
                 "district": r["district"],
-                "pm25": round(r["avg_pm25"], 2),
-                "last_reading": (
-                    r["last_reading"].isoformat() if r["last_reading"] else None
-                ),
+                "aqi": round(r["aqi"], 2),
+                "last_reading": r["reported_at"].isoformat(),
             }
             for r in rows
         ]
 
         if redis_client and redis_healthy:
-            await redis_client.setex(cache_key, CACHE_TTL, json.dumps(result))
+            try:
+                await redis_client.setex(cache_key, CACHE_TTL, json.dumps(result))
+            except RedisError:
+                logger.warning("Cache write unavailable")
 
         http_requests_total.labels(method="GET", endpoint="/aqi", status="200").inc()
         return result
@@ -158,7 +161,7 @@ async def get_aqi():
         http_requests_total.labels(
             method="GET", endpoint="/aqi", status="500"
         ).inc()
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise HTTPException(status_code=500, detail="Could not read station data")
     finally:
         request_duration_seconds.labels(endpoint="/aqi").observe(time.time() - start)
 
@@ -170,18 +173,14 @@ async def healthz():
 
 @app.get("/ready")
 async def ready():
-    if not db_healthy or not redis_healthy:
-        raise HTTPException(
-            status_code=503,
-            detail=f"Not ready — db={db_healthy} redis={redis_healthy}",
-        )
+    if not db_healthy or db_pool is None:
+        raise HTTPException(status_code=503, detail="Database unavailable")
     try:
         async with db_pool.acquire() as conn:
-            await conn.fetchval("SELECT 1")
-        await redis_client.ping()
-        return {"status": "ready"}
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+            await conn.fetchval("SELECT 1 FROM station_aqi_latest LIMIT 1")
+    except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
+        raise HTTPException(status_code=503, detail="Station data unavailable") from exc
+    return {"status": "ready"}
 
 
 @app.get("/metrics")

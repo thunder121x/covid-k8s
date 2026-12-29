@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import time
+from datetime import datetime
 
 import asyncpg
 import httpx
@@ -14,12 +15,12 @@ from prometheus_client import (
     Histogram,
     generate_latest,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="AQI Ingestor", version="1.0.0")
+app = FastAPI(title="Bangkok Air Monitor Ingestor", version="1.0.0")
 
 BANGKOK_STATIONS = [
     {"station_id": "@1862", "district": "Chatuchak"},
@@ -30,7 +31,7 @@ BANGKOK_STATIONS = [
 ]
 
 WAQI_TOKEN = os.getenv("WAQI_TOKEN", "")
-WAQI_BASE  = "https://api.waqi.info/feed"
+WAQI_BASE = "https://api.waqi.info/feed"
 
 ingest_requests_total = Counter(
     "ingest_requests_total", "Total ingest requests", ["status"]
@@ -44,6 +45,7 @@ aqi_last_ingest_timestamp = Gauge(
 
 db_pool: asyncpg.Pool | None = None
 db_healthy: bool = False
+fetch_task: asyncio.Task | None = None
 
 
 async def create_db_pool() -> asyncpg.Pool:
@@ -74,10 +76,10 @@ async def create_db_pool() -> asyncpg.Pool:
     raise last_exc or RuntimeError("DB connection failed")
 
 class SensorReading(BaseModel):
-    district: str
-    station_id: str
-    pm25: float
-    timestamp: float | None = None
+    district: str = Field(min_length=1, max_length=100)
+    station_id: str = Field(min_length=1, max_length=100)
+    pm25: float = Field(ge=0, allow_inf_nan=False)
+    timestamp: float | None = Field(default=None, ge=0, le=253402300799)
 
 async def init_schema(pool: asyncpg.Pool) -> None:
     async with pool.acquire() as conn:
@@ -89,6 +91,14 @@ async def init_schema(pool: asyncpg.Pool) -> None:
                 pm25        DOUBLE PRECISION NOT NULL
             );
         """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS station_aqi_latest (
+                station_id TEXT PRIMARY KEY,
+                district TEXT NOT NULL,
+                reported_at TIMESTAMPTZ NOT NULL,
+                aqi DOUBLE PRECISION NOT NULL CHECK (aqi >= 0 AND aqi <= 500)
+            );
+        """)
         try:
             await conn.execute(
                 "SELECT create_hypertable('sensor_readings', 'time', if_not_exists => TRUE);"
@@ -96,121 +106,120 @@ async def init_schema(pool: asyncpg.Pool) -> None:
         except Exception as exc:
             logger.warning("Hypertable init skipped: %s", exc)
 
-async def fetch_station_pm25(client: httpx.AsyncClient, station_id: str) -> float | None:
+async def fetch_station_aqi(
+    client: httpx.AsyncClient, station_id: str
+) -> tuple[float, datetime] | None:
     try:
-        url = f"{WAQI_BASE}/{station_id}/?token={WAQI_TOKEN}"
-        resp = await client.get(url, timeout=10.0)
-        resp.raise_for_status()
-        data = resp.json()
-
-        if data.get("status") != "ok":
-            logger.warning("WAQI status not ok for %s: %s", station_id, data)
+        response = await client.get(
+            f"{WAQI_BASE}/{station_id}/", params={"token": WAQI_TOKEN}, timeout=10
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if payload.get("status") != "ok":
             return None
 
-        pm25 = data["data"]["iaqi"].get("pm25", {}).get("v")
-        return float(pm25) if pm25 is not None else None
-
-    except Exception as exc:
-        logger.error("Failed to fetch station %s: %s", station_id, exc)
+        report = payload["data"]
+        aqi = float(report["iaqi"]["pm25"]["v"])
+        reported_at = datetime.fromisoformat(report["time"]["iso"])
+        if not 0 <= aqi <= 500 or reported_at.utcoffset() is None:
+            return None
+        return aqi, reported_at
+    except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+        # HTTP errors can contain the request URL, which carries the token.
+        logger.warning("WAQI report unavailable for %s (%s)", station_id, type(exc).__name__)
         return None
 
-@app.post("/fetch-bangkok", status_code=200)
+
+async def refresh_stations() -> list[dict]:
+    if db_pool is None:
+        raise RuntimeError("Database pool is unavailable")
+
+    results = []
+    started = time.monotonic()
+    try:
+        async with httpx.AsyncClient() as client:
+            readings = await asyncio.gather(*(
+                fetch_station_aqi(client, station["station_id"]) for station in BANGKOK_STATIONS
+            ))
+
+        async with db_pool.acquire() as conn:
+            for station, reading in zip(BANGKOK_STATIONS, readings, strict=True):
+                if reading is None:
+                    continue
+                aqi, reported_at = reading
+                updated = await conn.fetchval("""
+                    INSERT INTO station_aqi_latest (station_id, district, reported_at, aqi)
+                    VALUES ($1, $2, $3, $4)
+                    ON CONFLICT (station_id) DO UPDATE
+                    SET reported_at = EXCLUDED.reported_at, aqi = EXCLUDED.aqi
+                    WHERE EXCLUDED.reported_at > station_aqi_latest.reported_at
+                    RETURNING reported_at
+                """, station["station_id"], station["district"], reported_at, aqi)
+                if updated:
+                    aqi_last_ingest_timestamp.set_to_current_time()
+                    ingest_requests_total.labels(status="success").inc()
+                    results.append({"district": station["district"], "aqi": aqi})
+    finally:
+        ingest_duration_seconds.observe(time.monotonic() - started)
+    return results
+
+
+@app.post("/fetch-bangkok")
 async def fetch_bangkok():
     if not db_healthy or db_pool is None:
         raise HTTPException(status_code=503, detail="Database unavailable")
-
     if not WAQI_TOKEN:
-        raise HTTPException(status_code=500, detail="WAQI_TOKEN not configured")
-
-    results = []
-    start = time.time()
-
-    async with httpx.AsyncClient() as client:
-        for station in BANGKOK_STATIONS:
-            pm25 = await fetch_station_pm25(client, station["station_id"])
-            if pm25 is None:
-                continue
-
-            try:
-                async with db_pool.acquire() as conn:
-                    await conn.execute(
-                        """
-                        INSERT INTO sensor_readings (time, district, station_id, pm25)
-                        VALUES (NOW(), $1, $2, $3)
-                        """,
-                        station["district"],
-                        station["station_id"],
-                        pm25,
-                    )
-                aqi_last_ingest_timestamp.set(time.time())
-                ingest_requests_total.labels(status="success").inc()
-                results.append({"district": station["district"], "pm25": pm25})
-                logger.info("INFO: Inserted %s → PM2.5=%.1f", station["district"], pm25)
-
-            except Exception as exc:
-                ingest_requests_total.labels(status="error").inc()
-                logger.error("DB insert failed for %s: %s", station["district"], exc)
-
-    ingest_duration_seconds.observe(time.time() - start)
+        raise HTTPException(status_code=503, detail="Live feed is disabled")
+    try:
+        results = await refresh_stations()
+    except Exception:
+        logger.exception("Station refresh failed")
+        raise HTTPException(status_code=503, detail="Could not refresh station readings")
     return {"fetched": len(results), "stations": results}
 
+
 async def auto_fetch_loop() -> None:
-    await asyncio.sleep(10)
     while True:
-        logger.info("INFO: Auto-fetching Bangkok AQI data")
         try:
-            if db_pool is None:
-                logger.warning("Auto-fetch skipped: database pool is unavailable")
-                await asyncio.sleep(300)
-                continue
-
-            async with httpx.AsyncClient() as client:
-                for station in BANGKOK_STATIONS:
-                    pm25 = await fetch_station_pm25(client, station["station_id"])
-                    if pm25 is None:
-                        continue
-                    async with db_pool.acquire() as conn:
-                        await conn.execute(
-                            "INSERT INTO sensor_readings (time, district, station_id, pm25) VALUES (NOW(), $1, $2, $3)",
-                            station["district"], station["station_id"], pm25,
-                        )
-                    aqi_last_ingest_timestamp.set(time.time())
-                    ingest_requests_total.labels(status="success").inc()
-        except Exception as exc:
+            await refresh_stations()
+        except Exception:
             ingest_requests_total.labels(status="error").inc()
-            logger.error("Auto-fetch error: %s", exc)
+            logger.exception("Scheduled station refresh failed")
+        await asyncio.sleep(300)
 
-        await asyncio.sleep(300)  # 5 min
 
 @app.on_event("startup")
 async def startup() -> None:
-    global db_pool, db_healthy
+    global db_pool, db_healthy, fetch_task
     try:
         db_pool = await create_db_pool()
         await init_schema(db_pool)
         db_healthy = True
-        # logger.info("INFO: Database pool ready")
     except Exception as exc:
         logger.error("DB startup failed: %s", exc)
-        db_healthy = False
+        raise
 
-    asyncio.create_task(auto_fetch_loop())
+    if WAQI_TOKEN:
+        fetch_task = asyncio.create_task(auto_fetch_loop())
 
 
 @app.on_event("shutdown")
 async def shutdown() -> None:
+    if fetch_task is not None:
+        fetch_task.cancel()
+        await asyncio.gather(fetch_task, return_exceptions=True)
     if db_pool:
         await db_pool.close()
 
 
 @app.post("/ingest", status_code=201)
 async def ingest(reading: SensorReading):
-    """Endpoint manuel existant — inchangé."""
+    """Accept a manual PM2.5 concentration into the legacy sensor stream."""
     if not db_healthy or db_pool is None:
         ingest_requests_total.labels(status="error").inc()
         raise HTTPException(status_code=503, detail="Database unavailable")
 
-    ts = reading.timestamp or time.time()
+    ts = reading.timestamp if reading.timestamp is not None else time.time()
     start = time.time()
     try:
         async with db_pool.acquire() as conn:
@@ -224,7 +233,7 @@ async def ingest(reading: SensorReading):
     except Exception as exc:
         ingest_requests_total.labels(status="error").inc()
         logger.error("Ingest failed: %s", exc)
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise HTTPException(status_code=500, detail="Could not save the reading")
     finally:
         ingest_duration_seconds.observe(time.time() - start)
 

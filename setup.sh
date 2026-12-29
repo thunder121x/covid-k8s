@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Guardian of the Cluster — one-shot local demo setup
+# Bangkok Air Monitor — one-shot local demo setup
 # Prerequisites: minikube, kubectl, helm, docker, openssl, bc
 
 set -euo pipefail
 
 CLUSTER_NAME="guardian"
-NODES=1
+NODES="${NODES:-1}"
 CPUS=2
 MEMORY_MB=3072
 K8S_DIR="$(cd "$(dirname "$0")/k8s" && pwd)"
@@ -37,14 +37,13 @@ else
 fi
 
 : "${DB_PASSWORD:?DB_PASSWORD is not set. Add it to .env or export it.}"
-: "${DISCORD_ID:?DISCORD_ID is not set. Add it to .env or export it.}"
-: "${DISCORD_TOKEN:?DISCORD_TOKEN is not set. Add it to .env or export it.}"
-: "${WAQI_TOKEN:?WAQI_TOKEN is not set. Add it to .env or export it.}"
-
-# Construct the full Discord webhook URL from split parts (matches namespace.yaml)
-DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/${DISCORD_ID}/${DISCORD_TOKEN}"
-export DISCORD_WEBHOOK_URL
-ok "Secrets loaded (DISCORD_WEBHOOK_URL constructed from DISCORD_ID + DISCORD_TOKEN)"
+if [[ -n "${DISCORD_ID:-}" && -n "${DISCORD_TOKEN:-}" ]]; then
+  DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/${DISCORD_ID}/${DISCORD_TOKEN}"
+  alertmanager=(--set alertmanager.enabled=true)
+else
+  DISCORD_WEBHOOK_URL=""
+  alertmanager=(--set alertmanager.enabled=false)
+fi
 
 # ─── 1. Start minikube (idempotent) ──────────────────────────────────────────
 step "1 — Starting minikube ($NODES nodes, ${CPUS} CPU, ${MEMORY_MB}MB RAM)"
@@ -97,14 +96,15 @@ helm repo add prometheus-community https://prometheus-community.github.io/helm-c
 helm repo update
 
 # Inject Discord webhook URL into values before installing
-HELM_VALUES_TMP="/tmp/guardian-helm-values-$$.yaml"
+HELM_VALUES_TMP=$(mktemp)
+trap 'rm -f "$HELM_VALUES_TMP"' EXIT
 sed "s|REPLACE_WITH_DISCORD_WEBHOOK_URL|${DISCORD_WEBHOOK_URL}|g" \
   "$HELM_DIR/values-prometheus.yaml" > "$HELM_VALUES_TMP"
 
 helm upgrade --install kube-prometheus-stack \
   prometheus-community/kube-prometheus-stack \
-  -n monitoring --create-namespace \
-  -f "$HELM_VALUES_TMP" \
+  --kube-context "$CLUSTER_NAME" -n monitoring --create-namespace \
+  -f "$HELM_VALUES_TMP" "${alertmanager[@]}" \
   --wait --timeout 10m
 rm -f "$HELM_VALUES_TMP"
 ok "kube-prometheus-stack installed"
@@ -113,57 +113,63 @@ ok "kube-prometheus-stack installed"
 step "5 — Applying Kubernetes manifests"
 
 # 5a. Namespace + ConfigMap + Secret
-# envsubst fills ${DB_PASSWORD}, ${DISCORD_ID}, ${DISCORD_TOKEN} in namespace.yaml
-envsubst < "$K8S_DIR/namespace.yaml" | kubectl apply -f -
+kubectl --context "$CLUSTER_NAME" apply -f "$K8S_DIR/namespace.yaml"
+printf 'db-password=%s\nwaqi-token=%s\n' "$DB_PASSWORD" "${WAQI_TOKEN:-}" |
+  kubectl --context "$CLUSTER_NAME" -n guardian create secret generic guardian-secrets \
+    --from-env-file=/dev/stdin --dry-run=client -o yaml |
+  kubectl --context "$CLUSTER_NAME" apply -f -
 ok "Namespace, ConfigMap, Secret applied"
 
 # 5b. Storage layer (must be ready before apps connect)
-kubectl apply -f "$K8S_DIR/timescaledb-statefulset.yaml"
-kubectl apply -f "$K8S_DIR/redis-deployment.yaml"
+kubectl --context "$CLUSTER_NAME" apply -f "$K8S_DIR/timescaledb-statefulset.yaml"
+kubectl --context "$CLUSTER_NAME" apply -f "$K8S_DIR/redis-deployment.yaml"
 info "Waiting for TimescaleDB …"
-kubectl rollout status statefulset/timescaledb -n guardian --timeout=120s
+kubectl --context "$CLUSTER_NAME" rollout status statefulset/timescaledb -n guardian --timeout=120s
 info "Waiting for Redis …"
-kubectl rollout status deployment/redis -n guardian --timeout=60s
+kubectl --context "$CLUSTER_NAME" rollout status deployment/redis -n guardian --timeout=60s
 ok "Storage layer ready"
 
 # 5c. Application deployments
-kubectl apply -f "$K8S_DIR/frontend-deployment.yaml"
-kubectl apply -f "$K8S_DIR/ingestor-deployment.yaml"
-kubectl apply -f "$K8S_DIR/dashboard-deployment.yaml"
-kubectl apply -f "$K8S_DIR/aggregator-deployment.yaml"
+kubectl --context "$CLUSTER_NAME" apply -f "$K8S_DIR/ingestor-deployment.yaml"
+kubectl --context "$CLUSTER_NAME" apply -f "$K8S_DIR/dashboard-deployment.yaml"
+kubectl --context "$CLUSTER_NAME" apply -f "$K8S_DIR/aggregator-deployment.yaml"
+kubectl --context "$CLUSTER_NAME" apply -f "$K8S_DIR/frontend-deployment.yaml"
 ok "Application deployments applied"
 
 # 5d. HPA (requires metrics-server)
-kubectl apply -f "$K8S_DIR/hpa.yaml"
+kubectl --context "$CLUSTER_NAME" apply -f "$K8S_DIR/hpa.yaml"
 ok "HPA applied"
 
 # 5e. Ingress
 # Generate self-signed TLS cert for guardian.local
-if ! kubectl get secret guardian-tls -n guardian &>/dev/null; then
+if ! kubectl --context "$CLUSTER_NAME" get secret guardian-tls -n guardian &>/dev/null; then
   info "Generating self-signed TLS certificate …"
+  tls_dir=$(mktemp -d)
   openssl req -x509 -nodes -newkey rsa:2048 -days 365 \
-    -keyout /tmp/guardian.key \
-    -out    /tmp/guardian.crt \
-    -subj   "/CN=guardian.local/O=Guardian"
-  kubectl create secret tls guardian-tls \
+    -keyout "$tls_dir/guardian.key" \
+    -out    "$tls_dir/guardian.crt" \
+    -subj   "/CN=guardian.local/O=Guardian" \
+    -addext "subjectAltName=DNS:guardian.local"
+  kubectl --context "$CLUSTER_NAME" create secret tls guardian-tls \
     -n guardian \
-    --cert=/tmp/guardian.crt \
-    --key=/tmp/guardian.key
-  rm -f /tmp/guardian.key /tmp/guardian.crt
+    --cert="$tls_dir/guardian.crt" \
+    --key="$tls_dir/guardian.key"
+  rm -f "$tls_dir/guardian.key" "$tls_dir/guardian.crt"
+  rmdir "$tls_dir"
 fi
-kubectl apply -f "$K8S_DIR/ingress.yaml"
+kubectl --context "$CLUSTER_NAME" apply -f "$K8S_DIR/ingress.yaml"
 ok "Ingress applied"
 
 # 5f. Prometheus alert rules (kube-prometheus-stack CRD must be installed first)
-kubectl apply -f "$K8S_DIR/prometheus-rules.yaml"
+kubectl --context "$CLUSTER_NAME" apply -f "$K8S_DIR/prometheus-rules.yaml"
 ok "PrometheusRule applied"
 
 # ─── 6. Wait for all pods to be ready ────────────────────────────────────────
 step "6 — Waiting for all pods in guardian namespace"
-kubectl rollout status deployment/frontend        -n guardian --timeout=60s
-kubectl rollout status deployment/aqi-ingestor   -n guardian --timeout=120s
-kubectl rollout status deployment/dashboard-api  -n guardian --timeout=120s
-kubectl rollout status deployment/data-aggregator -n guardian --timeout=120s
+kubectl --context "$CLUSTER_NAME" rollout status deployment/frontend        -n guardian --timeout=60s
+kubectl --context "$CLUSTER_NAME" rollout status deployment/aqi-ingestor   -n guardian --timeout=120s
+kubectl --context "$CLUSTER_NAME" rollout status deployment/dashboard-api  -n guardian --timeout=120s
+kubectl --context "$CLUSTER_NAME" rollout status deployment/data-aggregator -n guardian --timeout=120s
 ok "All application pods ready"
 
 # ─── 7. Print access information ─────────────────────────────────────────────
@@ -173,7 +179,7 @@ MINIKUBE_IP=$(minikube ip -p "$CLUSTER_NAME")
 # minikube service --url blocks on Docker driver multi-node — print instructions instead
 echo -e "
 ${BOLD}╔══════════════════════════════════════════════╗${NC}
-${BOLD}║     Guardian of the Cluster — Ready          ║${NC}
+${BOLD}║     Bangkok Air Monitor — Ready          ║${NC}
 ${BOLD}╚══════════════════════════════════════════════╝${NC}
 
 ── Needs minikube tunnel ──────────────────────────
@@ -185,12 +191,10 @@ ${BOLD}╚═══════════════════════�
 
   ${GREEN}React Map${NC}      https://guardian.local/
   ${GREEN}Dashboard API${NC}  https://guardian.local/api/aqi
-  ${GREEN}Ingest (POST)${NC}  https://guardian.local/ingest
 
 ── No tunnel needed (port-forward) ───────────────
   ${YELLOW}kubectl port-forward svc/kube-prometheus-stack-grafana 3000:80 -n monitoring${NC}
   ${GREEN}Grafana${NC}        http://localhost:3000
-             admin / guardian-admin
 
   ${YELLOW}kubectl port-forward svc/kube-prometheus-stack-prometheus 9090:9090 -n monitoring${NC}
   ${GREEN}Prometheus${NC}     http://localhost:9090

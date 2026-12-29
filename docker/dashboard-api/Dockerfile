@@ -10,11 +10,13 @@ RUN pip install --no-cache-dir \
     prometheus-client==0.20.0 \
     pydantic==2.6.1
 
+RUN useradd --create-home app
 COPY app.py .
+USER app
 
 EXPOSE 8001
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8001/healthz')"
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/ready')"
 
 CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8001", "--workers", "1"]
