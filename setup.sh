@@ -56,7 +56,7 @@ else
     --cpus "$CPUS" \
     --memory "$MEMORY_MB" \
     --driver docker \
-    --kubernetes-version stable \
+    --kubernetes-version "${KUBERNETES_VERSION:-v1.35.1}" \
     --addons ingress,metrics-server
   ok "minikube cluster started"
 fi
@@ -72,10 +72,6 @@ ok "ingress + metrics-server enabled"
 # distributes the image to all nodes so imagePullPolicy: Never keeps working.
 step "3 — Building and loading Docker images"
 FRONTEND_DIR="$(cd "$(dirname "$0")/aqi-map-web" && pwd)"
-
-info "Building React frontend …"
-npm --prefix "$FRONTEND_DIR" ci
-npm --prefix "$FRONTEND_DIR" run build
 
 docker build -t guardian/frontend:latest        "$FRONTEND_DIR"
 docker build -t guardian/aqi-ingestor:latest    "$DOCKER_DIR/ingestor"

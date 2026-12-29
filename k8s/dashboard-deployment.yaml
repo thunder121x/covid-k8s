@@ -26,6 +26,13 @@ spec:
         prometheus.io/path:   "/metrics"
         prometheus.io/port:   "8001"
     spec:
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: dashboard-api
       containers:
         - name: dashboard-api
           image: guardian/dashboard-api:latest

@@ -39,7 +39,11 @@ if [[ "$scenario" == node ]]; then
     echo "The node scenario requires at least two schedulable Minikube nodes." >&2
     exit 1
   fi
-  target=$("${kubectl_local[@]}" get pod "$pod" -o jsonpath='{.spec.nodeName}')
+  target=$("${kubectl_local[@]}" get pods -l "app=$deployment" -o json |
+    python3 -c 'import collections,json,sys
+pods = json.load(sys.stdin)["items"]
+counts = collections.Counter(pod["spec"]["nodeName"] for pod in pods if not pod["metadata"].get("deletionTimestamp"))
+print(min(counts, key=counts.get))')
   node="$target"
   limit=90
 else
@@ -49,7 +53,7 @@ fi
 start=$SECONDS
 if [[ "$scenario" == node ]]; then
   "${kubectl_local[@]}" cordon "$node"
-  "${kubectl_local[@]}" drain "$node" --ignore-daemonsets --delete-emptydir-data --timeout=90s
+  "${kubectl_local[@]}" drain "$node" --ignore-daemonsets --pod-selector="app=$deployment" --timeout=90s
 else
   "${kubectl_local[@]}" delete pod "$pod" --wait=false
 fi
@@ -60,11 +64,11 @@ while (( SECONDS <= deadline )); do
     python3 -c 'import json,sys
 pods = json.load(sys.stdin)["items"]
 print(sum(
-    pod["metadata"]["name"] != sys.argv[1]
+    (pod["metadata"]["name"] != sys.argv[1] if not sys.argv[2] else pod["spec"].get("nodeName") != sys.argv[2])
     and not pod["metadata"].get("deletionTimestamp")
     and any(c["type"] == "Ready" and c["status"] == "True" for c in pod["status"].get("conditions", []))
     for pod in pods
-))' "$pod")
+))' "$pod" "$node")
   if (( ready >= desired )); then
     printf '%s replica recovery: %ss (target ≤%ss)\n' "$scenario" "$((SECONDS - start))" "$limit"
     exit 0
