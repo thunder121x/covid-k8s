@@ -33,7 +33,6 @@ jobs:
       DB_PASSWORD: minikube-ci-only
       NODES: 2
       KUBERNETES_VERSION: v1.35.1
-      KUBECONFIG: ${{ runner.temp }}/portfolio-kubeconfig
     steps:
       - uses: actions/checkout@v4
       - name: Install Minikube
@@ -47,6 +46,7 @@ jobs:
           printf '%s  minikube\n' "$expected" | sha256sum --check
           chmod +x minikube
           echo "$install_dir" >> "$GITHUB_PATH"
+          echo "KUBECONFIG=$RUNNER_TEMP/portfolio-kubeconfig" >> "$GITHUB_ENV"
       - name: Start the two-node Kubernetes stack
         run: bash setup.sh
       - name: Verify namespace resources, HTTPS ingress and station data
